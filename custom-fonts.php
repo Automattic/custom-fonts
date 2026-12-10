@@ -3,7 +3,7 @@
 Plugin Name: Custom Fonts
 Plugin URI: https://automattic.com/
 Description: Easily preview and add fonts to your WordPress site
-Version: 3.0.7
+Version: 3.1.0
 License: GPL2+
 Author: Matt Wiebe
 Author URI: https://automattic.com/
