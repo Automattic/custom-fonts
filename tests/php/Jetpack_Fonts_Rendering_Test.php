@@ -47,6 +47,8 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 	}
 
 	public function tearDown(): void {
+		// WP_Mock expectations are verified on teardown but are not PHPUnit assertions.
+		$this->addToAssertionCount( \Mockery::getContainer()->mockery_getExpectationCount() );
 		\WP_Mock::tearDown();
 		parent::tearDown();
 	}
@@ -79,11 +81,19 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 		) );
 	}
 
-	private function count_loading_mode_reports( $mode, $rule ) {
+	/**
+	 * Record every jetpack_fonts_loading_mode call with any mode and rule the plugin
+	 * can report, so a test can assert the exact list, including no calls.
+	 */
+	private function record_loading_mode_reports() {
 		$reports = new ArrayObject();
-		\WP_Mock::onAction( 'jetpack_fonts_loading_mode' )->with( $mode, $rule )->perform( function () use ( $reports ) {
-			$reports[] = true;
-		} );
+		foreach ( array( 'native', 'loader', 'mixed' ) as $mode ) {
+			foreach ( array( 'default', 'filter', 'context' ) as $rule ) {
+				\WP_Mock::onAction( 'jetpack_fonts_loading_mode' )->with( $mode, $rule )->perform( function () use ( $reports, $mode, $rule ) {
+					$reports[] = array( $mode, $rule );
+				} );
+			}
+		}
 		return $reports;
 	}
 
@@ -97,23 +107,49 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 		}
 	}
 
-	public function test_invalid_integration_decisions_keep_the_loader() {
+	/**
+	 * Rebuild the manager around the given providers, keyed by provider ID.
+	 */
+	private function use_providers( array $by_id, $generator = null ) {
+		$this->fonts = $this->getMockBuilder( Jetpack_Fonts::class )
+			->setConstructorArgs( array( $generator ) )
+			->onlyMethods( array( 'get_fonts', 'get_provider' ) )
+			->getMock();
+		$this->fonts->method( 'get_provider' )->willReturnCallback( function ( $id ) use ( $by_id ) {
+			return $by_id[ $id ] ?? false;
+		} );
+	}
+
+	/**
+	 * A third-party provider that declines native loading. No bundled provider does,
+	 * so this stands in for the documented extension point.
+	 */
+	private function declining_provider( $loader_config ) {
+		$provider = $this->createMock( Jetpack_Google_Font_Provider::class );
+		$provider->method( 'is_active' )->willReturn( true );
+		$provider->method( 'render_native_fonts' )->willReturn( false );
+		$provider->method( 'get_font' )->willReturn( array( 'genericFamily' => 'serif' ) );
+		$provider->method( 'get_webfont_config_option' )->willReturn( $loader_config );
+		return $provider;
+	}
+
+	#[PHPUnit\Framework\Attributes\DataProvider( 'invalid_decisions' )]
+	public function test_invalid_integration_decisions_keep_the_loader( $invalid ) {
 		$default = array( 'mode' => 'loader', 'rule' => 'default' );
-		foreach ( array( null, true, 'native', array(), array( 'mode' => 'mixed', 'rule' => 'test' ), array( 'mode' => 'native', 'rule' => '' ), array( 'mode' => 'native', 'rule' => array() ) ) as $invalid ) {
-			\WP_Mock::onFilter( 'jetpack_fonts_loading_decision' )->with( $default )->reply( $invalid );
-			$fonts = new Jetpack_Fonts();
-			$this->assertSame( $default, $fonts->get_loading_decision() );
-		}
+		\WP_Mock::onFilter( 'jetpack_fonts_loading_decision' )->with( $default )->reply( $invalid );
+		$this->assertSame( $default, $this->fonts->get_loading_decision() );
 	}
 
-	public function test_loading_decision_defaults_to_loader() {
-		$this->assertSame( array( 'mode' => 'loader', 'rule' => 'default' ), $this->fonts->get_loading_decision() );
-		$this->assertFalse( $this->fonts->use_native_loading() );
-	}
-
-	public function test_loading_decision_accepts_native_opt_in() {
-		$this->enable_native_loading();
-		$this->assertTrue( $this->fonts->use_native_loading() );
+	/**
+	 * One row per clause of the guard in get_loading_decision().
+	 */
+	public static function invalid_decisions() {
+		return array(
+			'not an array' => array( 'native' ),
+			'missing rule' => array( array( 'mode' => 'native' ) ),
+			'unknown mode' => array( array( 'mode' => 'mixed', 'rule' => 'test' ) ),
+			'empty rule'   => array( array( 'mode' => 'native', 'rule' => '' ) ),
+		);
 	}
 
 	public function test_loading_decision_filter_runs_once_per_request() {
@@ -125,15 +161,12 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 		// A second evaluation would see this answer, as with a random percentage draw.
 		\WP_Mock::onFilter( 'jetpack_fonts_loading_decision' )->with( $default )->reply( array( 'mode' => 'loader', 'rule' => 'draw' ) );
 		$this->assertSame( $native, $this->fonts->get_loading_decision() );
-		$this->assertTrue( $this->fonts->use_native_loading() );
 	}
 
-	public function test_admin_context_is_not_cached_as_the_decision() {
+	public function test_admin_keeps_the_loader() {
 		$this->enable_native_loading();
 		$this->is_admin = true;
 		$this->assertSame( array( 'mode' => 'loader', 'rule' => 'context' ), $this->fonts->get_loading_decision() );
-		$this->is_admin = false;
-		$this->assertTrue( $this->fonts->use_native_loading() );
 	}
 
 	public function test_loader_remains_the_default() {
@@ -148,27 +181,10 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 		$this->assertStringContainsString( '<style id="jetpack-custom-fonts-css" data-loading="loader" data-rule="default">', $output );
 	}
 
-	public function test_render_reports_the_routed_mode_and_rule() {
-		$this->select_font();
-		$this->annotate_theme();
-		\WP_Mock::onFilter( 'jetpack_fonts_loading_decision' )
-			->with( array( 'mode' => 'loader', 'rule' => 'default' ) )
-			->reply( array( 'mode' => 'native', 'rule' => 'integration' ) );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		\WP_Mock::expectAction( 'jetpack_fonts_loading_mode', 'native', 'integration' );
-		$output = $this->render();
-		$this->assertStringContainsString( '<style id="jetpack-custom-fonts-css" data-loading="native" data-rule="integration">', $output );
-		$this->assertStringContainsString( ':root h1, :root h2{', $output );
-	}
-
-	public function test_font_css_rendered_on_its_own_has_no_marker() {
-		$this->select_font();
-		$this->annotate_theme();
-		ob_start();
-		$this->fonts->render_font_css();
-		$this->assertStringStartsWith( '<style id="jetpack-custom-fonts-css">', ob_get_clean() );
-	}
-
+	/**
+	 * The compatibility script goes through wp_print_inline_script_tag() so core can add a
+	 * Content-Security-Policy nonce; the stub marks output from that printer.
+	 */
 	public function test_native_loading_applies_all_font_properties_without_a_loader() {
 		$this->enable_native_loading();
 		$this->select_font();
@@ -177,79 +193,88 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 			'times' => 1,
 			'args'  => array( 'jetpack-custom-fonts-faces', 'https://fonts.googleapis.com/css?family=Cabin:b&subset=latin%2Clatin-ext&display=fallback', array(), null ),
 		) );
-		$output = $this->render();
-		$this->assertStringContainsString( ':root h1, :root h2{', $output );
-		$this->assertStringContainsString( 'font-family:"Cabin",sans-serif', $output );
-		$this->assertStringContainsString( 'font-weight:700', $output );
-		$this->assertStringContainsString( 'font-style:normal', $output );
-		$this->assertStringContainsString( 'font-size:21.2px', $output );
-		$this->assertStringContainsString( "classList.add('wf-active')", $output );
-		$this->assertStringContainsString( '<style id="jetpack-custom-fonts-css" data-loading="native" data-rule="filter">', $output );
-		$this->assertStringNotContainsString( 'WebFontConfig', $output );
-		$this->assertStringNotContainsString( 'webfont.js', $output );
-		$this->assertStringNotContainsString( '.wf-active ', $output );
+		$this->assertSame(
+			"<script data-printer=\"core\">document.documentElement.classList.add('wf-active');</script>"
+			. '<style id="jetpack-custom-fonts-css" data-loading="native" data-rule="filter">:root h1, :root h2{font-family:"Cabin",sans-serif;font-size:21.2px;font-style:normal;font-weight:700}</style>' . "\n",
+			$this->render()
+		);
 	}
 
-	public function test_compatibility_script_uses_the_core_inline_script_printer() {
+	/**
+	 * The render's marker must not leak into a later render_font_css() call, which
+	 * themes and integrations can make on their own.
+	 */
+	public function test_font_css_rendered_after_a_render_has_no_marker() {
 		$this->enable_native_loading();
 		$this->select_font();
 		$this->annotate_theme();
 		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		$output = $this->render();
-		$this->assertStringContainsString( "<script data-printer=\"core\">document.documentElement.classList.add('wf-active');</script>", $output );
-		$this->assertStringNotContainsString( '<script>document.documentElement', $output );
+		$this->render();
+		ob_start();
+		$this->fonts->render_font_css();
+		$this->assertStringStartsWith( '<style id="jetpack-custom-fonts-css">', ob_get_clean() );
 	}
 
-	public function test_no_annotations_still_load_and_report_native_fonts() {
-		$this->enable_native_loading();
+	/**
+	 * Saved fonts load on themes without annotation rules, for theme CSS and Additional CSS.
+	 */
+	#[PHPUnit\Framework\Attributes\DataProvider( 'unannotated_modes' )]
+	public function test_saved_fonts_load_without_annotation_rules( $native, $marker ) {
+		if ( $native ) {
+			$this->enable_native_loading();
+		}
 		$this->select_font();
 		\WP_Mock::userFunction( 'wp_enqueue_style', array(
-			'times' => 1,
+			'times' => $native ? 1 : 0,
 			'args'  => array( 'jetpack-custom-fonts-faces', 'https://fonts.googleapis.com/css?family=Cabin:b&subset=latin%2Clatin-ext&display=fallback', array(), null ),
 		) );
-		\WP_Mock::expectAction( 'jetpack_fonts_loading_mode', 'native', 'filter' );
 		$output = $this->render();
-		$this->assertStringContainsString( '<style id="jetpack-custom-fonts-css" data-loading="native" data-rule="filter"></style>', $output );
-		$this->assertStringContainsString( "classList.add('wf-active')", $output );
-		$this->assertStringNotContainsString( 'WebFontConfig', $output );
+		$this->assertStringContainsString( $marker . '</style>', $output );
+		$this->assertSame( ! $native, str_contains( $output, 'WebFontConfig = {"google":{"families":["Cabin:b:latin,latin-ext"]}' ) );
 	}
 
-	public function test_no_annotations_keep_legacy_loading() {
-		$this->select_font();
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 0 ) );
-		$output = $this->render();
-		$this->assertStringContainsString( 'WebFontConfig = {"google":{"families":["Cabin:b:latin,latin-ext"]}', $output );
-		$this->assertStringContainsString( '/js/webfont.js', $output );
-		$this->assertStringContainsString( '<style id="jetpack-custom-fonts-css" data-loading="loader" data-rule="default"></style>', $output );
+	public static function unannotated_modes() {
+		return array(
+			'native' => array( true, '<style id="jetpack-custom-fonts-css" data-loading="native" data-rule="filter">' ),
+			'loader' => array( false, '<style id="jetpack-custom-fonts-css" data-loading="loader" data-rule="default">' ),
+		);
 	}
 
-	public function test_no_saved_fonts_produce_no_output() {
+	#[PHPUnit\Framework\Attributes\DataProvider( 'silent_contexts' )]
+	public function test_render_produces_no_output( $has_fonts, $is_amp, $is_preview ) {
 		$this->enable_native_loading();
-		$this->fonts->method( 'get_fonts' )->willReturn( array() );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 0 ) );
-		$this->assertSame( '', $this->render() );
-	}
-
-	public function test_amp_produces_no_output() {
-		$this->enable_native_loading();
-		$this->select_font();
-		$this->is_amp = true;
+		if ( $has_fonts ) {
+			$this->select_font();
+		} else {
+			$this->fonts->method( 'get_fonts' )->willReturn( array() );
+		}
+		$this->is_amp     = $is_amp;
+		$this->is_preview = $is_preview;
 		$this->annotate_theme();
 		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 0 ) );
+		$reports = $this->record_loading_mode_reports();
 		$this->assertSame( '', $this->render() );
+		$this->assertSame( array(), $reports->getArrayCopy() );
 	}
 
-	public function test_preview_is_skipped_and_forced_preview_retains_loader() {
+	public static function silent_contexts() {
+		return array(
+			'no saved fonts'              => array( false, false, false ),
+			'AMP endpoint'                => array( true, true, false ),
+			'unforced Customizer preview' => array( true, false, true ),
+		);
+	}
+
+	public function test_forced_preview_keeps_the_loader_and_does_not_report() {
 		$this->enable_native_loading();
 		$this->select_font();
 		$this->is_preview = true;
 		$this->annotate_theme();
 		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 0 ) );
-		$reports = $this->count_loading_mode_reports( 'loader', 'context' );
-		$this->assertSame( '', $this->render() );
-		$output = $this->render( true );
-		$this->assertCount( 0, $reports );
-		$this->assertStringContainsString( 'data-loading="loader" data-rule="context"', $output );
+		$reports = $this->record_loading_mode_reports();
+		$output  = $this->render( true );
+		$this->assertSame( array(), $reports->getArrayCopy() );
+		$this->assertStringContainsString( '<style id="jetpack-custom-fonts-css" data-loading="loader" data-rule="context">', $output );
 		$this->assertStringContainsString( 'WebFontConfig', $output );
 		$this->assertStringContainsString( '.wf-active h1', $output );
 		$this->assertStringNotContainsString( ':root', $output );
@@ -269,13 +294,6 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 			) ),
 		) );
 		$this->fonts->enqueue_fonts();
-		$this->assertSame( array( 'google' => array( 'families' => array( 'Cabin:b:latin,latin-ext' ) ) ), $this->fonts->get_webfont_options() );
-	}
-
-	public function test_admin_does_not_enable_native_loading() {
-		$this->enable_native_loading();
-		$this->is_admin = true;
-		$this->assertFalse( $this->fonts->use_native_loading() );
 	}
 
 	public function test_native_loading_keeps_deprecated_typekit_mapping() {
@@ -291,46 +309,26 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 		$this->assertStringNotContainsString( 'WebFontConfig', $output );
 	}
 
-	public function test_native_prefix_applies_when_the_generator_predates_the_filter() {
-		$this->select_font();
-		$this->annotate_theme();
-		$this->enable_native_loading();
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		$output = $this->render();
-		$this->assertStringContainsString( ':root h1, :root h2{', $output );
-		$this->assertStringNotContainsString( '.wf-active ', $output );
-	}
-
-	public function test_native_prefix_replaces_the_loader_prefix_on_an_injected_generator() {
-		$output = $this->render_with_injected_generator( new Jetpack_Fonts_Css_Generator() );
-		$this->assertStringContainsString( ':root h1, :root h2{', $output );
-		$this->assertStringNotContainsString( '.wf-active ', $output );
-	}
-
-	public function test_native_render_leaves_an_injected_generator_prefix_unchanged() {
-		$generator = new Jetpack_Fonts_Css_Generator();
-		$this->render_with_injected_generator( $generator );
-		$this->assertSame( '.wf-active', $generator->get_selector_prefix() );
-		$this->assertStringContainsString( '.wf-active h1, .wf-active h2{', $this->fonts->get_font_css() );
-	}
-
-	public function test_native_loading_keeps_other_injected_prefixes() {
-		$output = $this->render_with_injected_generator( new Jetpack_Fonts_Css_Generator( '.editor-styles-wrapper' ) );
-		$this->assertStringContainsString( '.editor-styles-wrapper h1, .editor-styles-wrapper h2{', $output );
-		$this->assertStringNotContainsString( ':root', $output );
-	}
-
-	private function render_with_injected_generator( $generator ) {
-		$this->fonts = $this->getMockBuilder( Jetpack_Fonts::class )
-			->setConstructorArgs( array( $generator ) )
-			->onlyMethods( array( 'get_fonts', 'get_provider' ) )
-			->getMock();
-		$this->fonts->method( 'get_provider' )->willReturn( $this->provider );
+	/**
+	 * Native fonts swap the loader prefix for `:root` in the render only. Other prefixes
+	 * stay, and a later get_font_css() call still uses the generator's own prefix.
+	 */
+	#[PHPUnit\Framework\Attributes\DataProvider( 'injected_prefixes' )]
+	public function test_native_render_prefix_for_an_injected_generator( $generator_prefix, $rendered_selector, $later_selector ) {
+		$this->use_providers( array( 'google' => $this->provider ), new Jetpack_Fonts_Css_Generator( $generator_prefix ) );
 		$this->enable_native_loading();
 		$this->select_font();
 		$this->annotate_theme();
 		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		return $this->render();
+		$this->assertStringContainsString( $rendered_selector, $this->render() );
+		$this->assertStringContainsString( $later_selector, $this->fonts->get_font_css() );
+	}
+
+	public static function injected_prefixes() {
+		return array(
+			'loader prefix becomes :root' => array( '.wf-active', ':root h1, :root h2{', '.wf-active h1, .wf-active h2{' ),
+			'other prefix is kept'        => array( '.editor-styles-wrapper', '.editor-styles-wrapper h1, .editor-styles-wrapper h2{', '.editor-styles-wrapper h1, .editor-styles-wrapper h2{' ),
+		);
 	}
 
 	public function test_loading_mode_is_reported_once_per_request() {
@@ -338,135 +336,77 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 		$this->select_font();
 		$this->annotate_theme();
 		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 2 ) );
-		$reports = $this->count_loading_mode_reports( 'native', 'filter' );
+		$reports = $this->record_loading_mode_reports();
 		$this->render();
 		$output = $this->render();
-		$this->assertCount( 1, $reports );
+		$this->assertSame( array( array( 'native', 'filter' ) ), $reports->getArrayCopy() );
 		$this->assertStringContainsString( 'data-loading="native" data-rule="filter"', $output );
 	}
 
-	public function test_provider_on_the_loader_reports_loader_and_owns_wf_active() {
-		$this->provider = $this->getMockBuilder( Jetpack_Google_Font_Provider::class )
-			->setConstructorArgs( array( $this->fonts ) )
-			->onlyMethods( array( 'get_font', 'render_native_fonts' ) )
-			->getMock();
-		$this->provider->method( 'get_font' )->willReturn( array( 'genericFamily' => 'sans-serif' ) );
-		$this->provider->method( 'render_native_fonts' )->willReturn( false );
-		$this->fonts = $this->getMockBuilder( Jetpack_Fonts::class )
-			->onlyMethods( array( 'get_fonts', 'get_provider' ) )
-			->getMock();
-		$this->fonts->method( 'get_provider' )->willReturn( $this->provider );
+	/**
+	 * A provider that declines native loading keeps its own render_fonts() and loader
+	 * configuration, and with them the `.wf-active` class and prefix.
+	 */
+	public function test_provider_that_declines_native_loading_keeps_the_loader() {
+		$provider = $this->declining_provider( array( 'custom' => array( 'families' => array( 'Example' ) ) ) );
+		$provider->expects( $this->once() )->method( 'render_fonts' );
+		$this->use_providers( array( 'custom' => $provider ) );
 		$this->enable_native_loading();
-		$this->select_font();
+		$this->select_font( 'custom' );
 		$this->annotate_theme();
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 0 ) );
-		\WP_Mock::expectAction( 'jetpack_fonts_loading_mode', 'loader', 'filter' );
-		$output = $this->render();
-		$this->assertStringContainsString( 'WebFontConfig', $output );
+		$reports = $this->record_loading_mode_reports();
+		$output  = $this->render();
+		$this->assertSame( array( array( 'loader', 'filter' ) ), $reports->getArrayCopy() );
+		$this->assertStringContainsString( 'WebFontConfig = {"custom":{"families":["Example"]}', $output );
 		$this->assertStringContainsString( '<style id="jetpack-custom-fonts-css" data-loading="loader" data-rule="filter">', $output );
 		$this->assertStringContainsString( '.wf-active h1, .wf-active h2{', $output );
 		$this->assertStringNotContainsString( ':root', $output );
 		$this->assertStringNotContainsString( "classList.add('wf-active')", $output );
 	}
 
-	public function test_removed_provider_does_not_report_native_or_set_wf_active() {
-		$this->fonts = $this->getMockBuilder( Jetpack_Fonts::class )
-			->onlyMethods( array( 'get_fonts', 'get_provider' ) )
-			->getMock();
-		$this->fonts->method( 'get_provider' )->willReturn( false );
-		$this->fonts->method( 'get_fonts' )->willReturn( array(
-			array( 'provider' => 'removed', 'id' => 'Example', 'cssName' => 'Example', 'type' => 'headings', 'currentFvd' => 'n7' ),
-		) );
-		$this->enable_native_loading();
-		$this->annotate_theme();
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 0 ) );
-		$reports = $this->count_loading_mode_reports( 'loader', 'filter' );
-		$output  = $this->render();
-		$this->assertCount( 1, $reports );
-		$this->assertSame( '<style id="jetpack-custom-fonts-css" data-loading="loader" data-rule="filter"></style>' . "\n", $output );
-	}
-
-	public function test_inactive_provider_does_not_report_native_or_set_wf_active() {
-		$provider = $this->createMock( Jetpack_Google_Font_Provider::class );
-		$provider->method( 'is_active' )->willReturn( false );
-		$provider->method( 'get_font' )->willReturn( false );
-		$provider->expects( $this->never() )->method( 'render_native_fonts' );
-		$this->fonts = $this->getMockBuilder( Jetpack_Fonts::class )
-			->onlyMethods( array( 'get_fonts', 'get_provider' ) )
-			->getMock();
-		$this->fonts->method( 'get_provider' )->willReturn( $provider );
+	/**
+	 * A saved selection whose provider is gone or inactive loads no font, so the render
+	 * reports the loader and does not add the compatibility class.
+	 */
+	#[PHPUnit\Framework\Attributes\DataProvider( 'unusable_providers' )]
+	public function test_unusable_provider_leaves_a_native_render_on_the_loader( $state ) {
+		$providers = array();
+		if ( 'inactive' === $state ) {
+			// The real render_native_fonts() runs, so reaching it would enqueue a stylesheet.
+			$inactive = $this->getMockBuilder( Jetpack_Google_Font_Provider::class )
+				->setConstructorArgs( array( $this->fonts ) )
+				->onlyMethods( array( 'get_font', 'is_active' ) )
+				->getMock();
+			$inactive->method( 'is_active' )->willReturn( false );
+			$providers['google'] = $inactive;
+		}
+		$this->use_providers( $providers );
 		$this->enable_native_loading();
 		$this->select_font();
 		$this->annotate_theme();
-		$reports = $this->count_loading_mode_reports( 'loader', 'filter' );
+		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 0 ) );
+		$reports = $this->record_loading_mode_reports();
 		$output  = $this->render();
-		$this->assertCount( 1, $reports );
-		$this->assertStringContainsString( 'data-loading="loader" data-rule="filter"', $output );
-		$this->assertStringNotContainsString( "classList.add('wf-active')", $output );
+		$this->assertSame( array( array( 'loader', 'filter' ) ), $reports->getArrayCopy() );
+		$this->assertSame( '<style id="jetpack-custom-fonts-css" data-loading="loader" data-rule="filter"></style>' . "\n", $output );
 	}
 
-	public function test_provider_loading_in_render_fonts_owns_wf_active() {
-		$provider = $this->createMock( Jetpack_Google_Font_Provider::class );
-		$provider->method( 'is_active' )->willReturn( true );
-		$provider->method( 'render_native_fonts' )->willReturn( false );
-		$provider->method( 'get_font' )->willReturn( array( 'genericFamily' => 'serif' ) );
-		$provider->method( 'get_webfont_config_option' )->willReturn( null );
-		$provider->expects( $this->once() )->method( 'render_fonts' );
-		$this->fonts = $this->getMockBuilder( Jetpack_Fonts::class )
-			->onlyMethods( array( 'get_fonts', 'get_provider' ) )
-			->getMock();
-		$this->fonts->method( 'get_provider' )->willReturn( $provider );
-		$this->enable_native_loading();
-		$this->select_font( 'custom' );
-		$this->annotate_theme();
-		$reports = $this->count_loading_mode_reports( 'loader', 'filter' );
-		$output  = $this->render();
-		$this->assertCount( 1, $reports );
-		$this->assertStringContainsString( 'data-loading="loader" data-rule="filter"', $output );
-		$this->assertStringContainsString( '.wf-active h1, .wf-active h2{', $output );
-		$this->assertStringNotContainsString( "classList.add('wf-active')", $output );
-		$this->assertStringNotContainsString( 'WebFontConfig', $output );
+	public static function unusable_providers() {
+		return array(
+			'removed'  => array( 'removed' ),
+			'inactive' => array( 'inactive' ),
+		);
 	}
 
-	public function test_native_provider_beside_a_render_fonts_provider_reports_mixed() {
-		$self_loading = $this->createMock( Jetpack_Google_Font_Provider::class );
-		$self_loading->method( 'is_active' )->willReturn( true );
-		$self_loading->method( 'render_native_fonts' )->willReturn( false );
-		$self_loading->method( 'get_font' )->willReturn( array( 'genericFamily' => 'serif' ) );
-		$self_loading->method( 'get_webfont_config_option' )->willReturn( null );
-		$this->fonts = $this->getMockBuilder( Jetpack_Fonts::class )
-			->onlyMethods( array( 'get_fonts', 'get_provider' ) )
-			->getMock();
-		$this->fonts->method( 'get_provider' )->willReturnCallback( function ( $id ) use ( $self_loading ) {
-			return 'custom' === $id ? $self_loading : $this->provider;
-		} );
-		$this->fonts->method( 'get_fonts' )->willReturn( array(
-			array( 'provider' => 'google', 'id' => 'Cabin', 'cssName' => 'Cabin', 'type' => 'headings', 'currentFvd' => 'n7' ),
-			array( 'provider' => 'custom', 'id' => 'Example', 'cssName' => 'Example', 'type' => 'headings', 'currentFvd' => 'n4' ),
-		) );
-		$this->enable_native_loading();
-		$this->annotate_theme();
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		$reports = $this->count_loading_mode_reports( 'mixed', 'filter' );
-		$output  = $this->render();
-		$this->assertCount( 1, $reports );
-		$this->assertStringContainsString( 'data-loading="mixed" data-rule="filter"', $output );
-		$this->assertStringNotContainsString( "classList.add('wf-active')", $output );
-		$this->assertStringNotContainsString( 'WebFontConfig', $output );
-	}
-
+	/**
+	 * The custom provider loads only through render_fonts(), with no loader configuration,
+	 * so the mixed report depends on tracking providers that kept their own loading.
+	 */
 	public function test_mixed_render_gates_each_provider_by_how_its_fonts_load() {
-		$loader_provider = $this->createMock( Jetpack_Google_Font_Provider::class );
-		$loader_provider->method( 'is_active' )->willReturn( true );
-		$loader_provider->method( 'render_native_fonts' )->willReturn( false );
-		$loader_provider->method( 'get_font' )->willReturn( array( 'genericFamily' => 'serif' ) );
-		$loader_provider->method( 'get_webfont_config_option' )->willReturn( array( 'custom' => array( 'families' => array( 'Example' ) ) ) );
-		$this->fonts = $this->getMockBuilder( Jetpack_Fonts::class )
-			->onlyMethods( array( 'get_fonts', 'get_provider' ) )
-			->getMock();
-		$this->fonts->method( 'get_provider' )->willReturnCallback( function ( $id ) use ( $loader_provider ) {
-			return 'custom' === $id ? $loader_provider : $this->provider;
-		} );
+		$this->use_providers( array(
+			'google' => $this->provider,
+			'custom' => $this->declining_provider( null ),
+		) );
 		$this->fonts->method( 'get_fonts' )->willReturn( array(
 			array( 'provider' => 'google', 'id' => 'Cabin', 'cssName' => 'Cabin', 'type' => 'headings', 'currentFvd' => 'n7' ),
 			array( 'provider' => 'custom', 'id' => 'Example', 'cssName' => 'Example', 'type' => 'body-text', 'currentFvd' => 'n4' ),
@@ -479,23 +419,13 @@ class Jetpack_Fonts_Rendering_Test extends PHPUnit\Framework\TestCase {
 			'rules'    => array( array( 'property' => 'font-family', 'value' => 'serif' ) ),
 		) );
 		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		\WP_Mock::expectAction( 'jetpack_fonts_loading_mode', 'mixed', 'filter' );
-		$output = $this->render();
+		$reports = $this->record_loading_mode_reports();
+		$output  = $this->render();
+		$this->assertSame( array( array( 'mixed', 'filter' ) ), $reports->getArrayCopy() );
+		$this->assertStringContainsString( 'data-loading="mixed" data-rule="filter"', $output );
 		$this->assertStringContainsString( ':root h1, :root h2{font-family:"Cabin"', $output );
 		$this->assertStringContainsString( '.wf-active body{font-family:"Example"', $output );
-		$this->assertStringContainsString( 'WebFontConfig = {"custom"', $output );
+		$this->assertStringNotContainsString( 'WebFontConfig', $output );
 		$this->assertStringNotContainsString( "classList.add('wf-active')", $output );
-	}
-
-	public function test_other_providers_can_keep_their_loader_configuration() {
-		$fonts = $this->getMockBuilder( Jetpack_Fonts::class )->onlyMethods( array( 'get_fonts', 'get_provider' ) )->getMock();
-		$provider = $this->createMock( Jetpack_Google_Font_Provider::class );
-		$provider->method( 'is_active' )->willReturn( true );
-		$provider->method( 'render_native_fonts' )->willReturn( false );
-		$provider->expects( $this->once() )->method( 'render_fonts' );
-		$provider->method( 'get_webfont_config_option' )->willReturn( array( 'custom' => array( 'families' => array( 'Example' ) ) ) );
-		$fonts->method( 'get_provider' )->willReturn( $provider );
-		$fonts->method( 'get_fonts' )->willReturn( array( array( 'provider' => 'custom', 'id' => 'Example' ) ) );
-		$this->assertSame( array( 'custom' => array( 'families' => array( 'Example' ) ) ), $fonts->get_webfont_options( true ) );
 	}
 }

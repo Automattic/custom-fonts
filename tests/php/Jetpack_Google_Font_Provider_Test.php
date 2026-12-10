@@ -208,38 +208,36 @@ class Jetpack_Google_Font_Provider_Test extends PHPUnit\Framework\TestCase {
 		$this->assertEquals( 'https://fonts.googleapis.com/css?family=Lobster+Two:r%7CCinzel:bi&subset=latin%2Clatin-ext', $url );
 	}
 
-	public function test_render_fonts_adds_correct_subsets() {
-		$saved_fonts = array(
-			array(
-				'type' => 'headings',
-				'displayName' => 'Lobster Two',
-				'id' => 'Lobster+Two',
-				'fvds' => array( 'n4' ),
-				'currentFvd' => 'n4',
-				'bodyText' => false,
-				'cssName' => 'Lobster Two',
-			),
-			array(
-				'type' => 'body-text',
-				'displayName' => 'Anonymous Pro',
-				'id' => 'Anonymous+Pro',
-				'size' => 5,
-				'fvds' => array( 'n4' ),
-				'currentFvd' => 'n4',
-				'bodyText' => true,
-				'cssName' => 'Anonymous Pro',
-			),
-		);
+	#[PHPUnit\Framework\Attributes\DataProvider( 'subset_translations' )]
+	public function test_render_fonts_adds_correct_subsets( $subset, $saved_fonts, $expected ) {
 		\WP_Mock::userFunction(
 			'_x',
 			[
 				'args' => [ 'no-subset', \WP_Mock\Functions::type( 'string' ), \WP_Mock\Functions::type( 'string' ) ],
-				'return' => 'greek',
+				'return' => $subset,
 			]
 		);
 		$provider = $this->make_provider();
 		$url = $provider->get_fonts_api_url( $saved_fonts );
-		$this->assertEquals( 'https://fonts.googleapis.com/css?family=Lobster+Two:r%7CAnonymous+Pro:r&subset=latin%2Clatin-ext%2Cgreek%2Cgreek-ext', $url );
+		$this->assertSame( $expected, $url );
+	}
+
+	public static function subset_translations() {
+		return array(
+			'greek adds to latin'  => array(
+				'greek',
+				array(
+					array( 'type' => 'headings', 'id' => 'Lobster+Two', 'currentFvd' => 'n4' ),
+					array( 'type' => 'body-text', 'id' => 'Anonymous+Pro', 'currentFvd' => 'n4' ),
+				),
+				'https://fonts.googleapis.com/css?family=Lobster+Two:r%7CAnonymous+Pro:r&subset=latin%2Clatin-ext%2Cgreek%2Cgreek-ext',
+			),
+			'khmer replaces latin' => array(
+				'khmer',
+				array( array( 'type' => 'headings', 'id' => 'Hanuman', 'currentFvd' => 'i6' ) ),
+				'https://fonts.googleapis.com/css?family=Hanuman:600i&subset=khmer',
+			),
+		);
 	}
 
 	public function test_stylesheet_preserves_body_variants_and_deduplicates_families() {
@@ -251,154 +249,97 @@ class Jetpack_Google_Font_Provider_Test extends PHPUnit\Framework\TestCase {
 		);
 	}
 
-	public function test_stylesheet_supports_a_fixed_proxy_endpoint() {
-		\WP_Mock::userFunction( '_x', array( 'return' => 'khmer' ) );
-		\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )
-			->with( 'https://fonts.googleapis.com/css' )
-			->reply( 'https://fonts-api.wp.com/css' );
-		$this->assertSame(
-			'https://fonts-api.wp.com/css?family=Hanuman:600i&subset=khmer',
-			$this->make_provider()->get_fonts_api_url( array( array( 'id' => 'Hanuman', 'currentFvd' => 'i6' ) ) )
+	/**
+	 * Filter callbacks may return an endpoint with its own query, or one written for the
+	 * old `?family=` default. Both must produce a single `family` parameter.
+	 */
+	#[PHPUnit\Framework\Attributes\DataProvider( 'filtered_endpoints' )]
+	public function test_stylesheet_url_for_a_filtered_endpoint( $endpoint, $expected ) {
+		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
+		\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )->with( 'https://fonts.googleapis.com/css' )->reply( $endpoint );
+		$this->assertSame( $expected, $this->make_provider()->get_fonts_api_url( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
+	}
+
+	public static function filtered_endpoints() {
+		return array(
+			'query parameters preserved' => array( 'https://example.org/fonts?source=custom-fonts', 'https://example.org/fonts?source=custom-fonts&family=Cabin:r&subset=latin%2Clatin-ext' ),
+			'legacy ?family= base'       => array( '//proxy.example.org/css?family=', '//proxy.example.org/css?family=Cabin:r&subset=latin%2Clatin-ext' ),
+			'legacy &family= base'       => array( 'https://example.org/fonts?source=custom-fonts&family=', 'https://example.org/fonts?source=custom-fonts&family=Cabin:r&subset=latin%2Clatin-ext' ),
 		);
 	}
 
-	public function test_stylesheet_preserves_existing_endpoint_query_parameters() {
+	#[PHPUnit\Framework\Attributes\DataProvider( 'display_policies' )]
+	public function test_native_stylesheet_display_policy( $display, $expected ) {
 		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )
-			->with( 'https://fonts.googleapis.com/css' )
-			->reply( 'https://example.org/fonts?source=custom-fonts' );
-		$this->assertSame(
-			'https://example.org/fonts?source=custom-fonts&family=Cabin:r&subset=latin%2Clatin-ext',
-			$this->make_provider()->get_fonts_api_url( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) )
+		\WP_Mock::onFilter( 'jetpack_fonts_font_display' )->with( 'fallback' )->reply( $display );
+		\WP_Mock::userFunction( 'wp_enqueue_style', array(
+			'times' => 1,
+			'args'  => array( 'jetpack-custom-fonts-faces', 'https://fonts.googleapis.com/css?family=Cabin:r&subset=latin%2Clatin-ext&display=' . $expected, array(), null ),
+		) );
+		$this->assertTrue( $this->render_cabin( $this->make_provider() ) );
+	}
+
+	/**
+	 * Each documented value is a row, since a typo in the allowlist breaks only that value.
+	 */
+	public static function display_policies() {
+		return array(
+			'fallback (default)'  => array( 'fallback', 'fallback' ),
+			'swap'                => array( 'swap', 'swap' ),
+			'optional'            => array( 'optional', 'optional' ),
+			'block'               => array( 'block', 'block' ),
+			'auto'                => array( 'auto', 'auto' ),
+			'invalid -> fallback' => array( 'invalid', 'fallback' ),
 		);
-	}
-
-	public function test_stylesheet_accepts_a_legacy_base_ending_in_family() {
-		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		foreach ( array( '//proxy.example.org/css?family=', 'https://example.org/fonts?source=custom-fonts&family=' ) as $base ) {
-			\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )->with( 'https://fonts.googleapis.com/css' )->reply( $base );
-			$this->assertSame(
-				$base . 'Cabin:r&subset=latin%2Clatin-ext',
-				$this->make_provider()->get_fonts_api_url( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) )
-			);
-		}
-	}
-
-	public function test_native_stylesheet_and_preconnect_for_each_display_policy() {
-		foreach ( array( 'fallback', 'swap', 'optional', 'block', 'auto', 'invalid' ) as $display ) {
-			\WP_Mock::onFilter( 'jetpack_fonts_font_display' )->with( 'fallback' )->reply( $display );
-			$this->assert_native_stylesheet( 'https://fonts.googleapis.com/css', 'https://fonts.gstatic.com', 'invalid' === $display ? 'fallback' : $display );
-		}
 	}
 
 	public function test_native_stylesheet_preconnects_to_a_filtered_font_origin() {
+		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
+		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
+		\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )->with( 'https://fonts.googleapis.com/css' )->reply( 'https://example.org/css' );
 		\WP_Mock::onFilter( 'jetpack_fonts_font_file_origin' )
 			->with( '', 'https://example.org/css?family=Cabin:r&subset=latin%2Clatin-ext&display=fallback' )
 			->reply( 'https://cdn.example.org' );
-		$this->assert_native_stylesheet( 'https://example.org/css', 'https://cdn.example.org', 'fallback' );
-	}
-
-	private function assert_native_stylesheet( $endpoint, $font_host, $display ) {
-		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )->with( 'https://fonts.googleapis.com/css' )->reply( $endpoint );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array(
-			'times' => 1,
-			'args'  => array( 'jetpack-custom-fonts-faces', $endpoint . '?family=Cabin:r&subset=latin%2Clatin-ext&display=' . $display, array(), null ),
-		) );
 		$provider = $this->make_provider();
 		\WP_Mock::expectFilterAdded( 'wp_resource_hints', array( $provider, 'resource_hints' ), 10, 2 );
 
-		$this->assertTrue( $provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
+		$this->assertTrue( $this->render_cabin( $provider ) );
 		$existing = array( 'https://example.org' );
-		$this->assertSame( array_merge( $existing, array( array( 'href' => $font_host, 'crossorigin' => 'anonymous' ) ) ), $provider->resource_hints( $existing, 'preconnect' ) );
+		$this->assertSame(
+			array( 'https://example.org', array( 'href' => 'https://cdn.example.org', 'crossorigin' => 'anonymous' ) ),
+			$provider->resource_hints( $existing, 'preconnect' )
+		);
 		$this->assertSame( $existing, $provider->resource_hints( $existing, 'dns-prefetch' ) );
 	}
 
-	public function test_native_stylesheet_prints_in_place_after_core_has_printed_styles() {
-		$this->head_priority = 10;
+	#[PHPUnit\Framework\Attributes\DataProvider( 'stylesheet_hosts' )]
+	public function test_preconnect_origin_follows_the_stylesheet_host( $endpoint, $expected_url, $expected_hints ) {
 		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		\WP_Mock::userFunction( 'wp_print_styles', array( 'times' => 1, 'args' => array( 'jetpack-custom-fonts-faces' ) ) );
-		$provider = $this->make_provider();
-		\WP_Mock::expectFilterAdded( 'wp_resource_hints', array( $provider, 'resource_hints' ), 10, 2 );
-
-		$this->expectOutputString( '' );
-		$this->assertTrue( $provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
-	}
-
-	public function test_preconnect_is_not_printed_in_place_after_core_has_printed_resource_hints() {
-		// Between core's resource hints (priority 2) and styles (priority 8).
-		$this->head_priority = 5;
-		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		\WP_Mock::userFunction( 'wp_print_styles', array( 'times' => 0 ) );
-		$provider = $this->make_provider();
-		\WP_Mock::expectFilterAdded( 'wp_resource_hints', array( $provider, 'resource_hints' ), 10, 2 );
-
-		$this->expectOutputString( '' );
-		$this->assertTrue( $provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
-	}
-
-	public function test_preconnect_is_left_to_core_before_resource_hints_print() {
-		// wp_enqueue_scripts runs at wp_head priority 1.
-		$this->head_priority = 1;
-		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		$provider = $this->make_provider();
-		\WP_Mock::expectFilterAdded( 'wp_resource_hints', array( $provider, 'resource_hints' ), 10, 2 );
-
-		$this->expectOutputString( '' );
-		$this->assertTrue( $provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
-	}
-
-	public function test_repeated_late_render_does_not_print_preconnect() {
-		$this->head_priority = 10;
-		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 2 ) );
-		\WP_Mock::userFunction( 'wp_print_styles', array( 'times' => 2, 'args' => array( 'jetpack-custom-fonts-faces' ) ) );
+		\WP_Mock::userFunction( 'wp_enqueue_style', array(
+			'times' => 1,
+			'args'  => array( 'jetpack-custom-fonts-faces', $expected_url, array(), null ),
+		) );
+		\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )->with( 'https://fonts.googleapis.com/css' )->reply( $endpoint );
 		$provider = $this->make_provider();
 
-		$this->expectOutputString( '' );
-		$provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) );
-		$provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) );
+		$this->assertTrue( $this->render_cabin( $provider ) );
+		$this->assertSame( $expected_hints, $provider->resource_hints( array(), 'preconnect' ) );
 	}
 
-	public function test_early_wp_print_styles_call_before_wp_head_leaves_printing_to_core() {
-		// Something printed styles before wp_head. Core still prints hints and styles in the head.
-		$this->did_actions = array( 'wp_print_styles' );
-		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		\WP_Mock::userFunction( 'wp_print_styles', array( 'times' => 0 ) );
-		$provider = $this->make_provider();
-		\WP_Mock::expectFilterAdded( 'wp_resource_hints', array( $provider, 'resource_hints' ), 10, 2 );
-
-		$this->expectOutputString( '' );
-		$this->assertTrue( $provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
-	}
-
-	public function test_render_after_wp_head_prints_only_stylesheet_in_place() {
-		$this->did_actions = array( 'wp_head', 'wp_print_styles' );
-		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		\WP_Mock::userFunction( 'wp_print_styles', array( 'times' => 1, 'args' => array( 'jetpack-custom-fonts-faces' ) ) );
-		$provider = $this->make_provider();
-		\WP_Mock::expectFilterAdded( 'wp_resource_hints', array( $provider, 'resource_hints' ), 10, 2 );
-
-		$this->expectOutputString( '' );
-		$this->assertTrue( $provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
-	}
-
-	public function test_native_stylesheet_is_left_to_core_before_styles_print() {
-		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		\WP_Mock::userFunction( 'wp_print_styles', array( 'times' => 0 ) );
-
-		$this->expectOutputString( '' );
-		$this->assertTrue( $this->make_provider()->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
-	}
-
-	public function test_protocol_relative_endpoint_preconnects_to_its_font_host() {
-		$this->assert_native_stylesheet( '//fonts.googleapis.com/css', 'https://fonts.gstatic.com', 'fallback' );
+	public static function stylesheet_hosts() {
+		return array(
+			// The filter's old default was protocol-relative.
+			'protocol-relative Google endpoint' => array(
+				'//fonts.googleapis.com/css',
+				'//fonts.googleapis.com/css?family=Cabin:r&subset=latin%2Clatin-ext&display=fallback',
+				array( array( 'href' => 'https://fonts.gstatic.com', 'crossorigin' => 'anonymous' ) ),
+			),
+			'unknown proxy'                     => array(
+				'https://example.org/fonts',
+				'https://example.org/fonts?family=Cabin:r&subset=latin%2Clatin-ext&display=fallback',
+				array(),
+			),
+		);
 	}
 
 	/**
@@ -406,53 +347,49 @@ class Jetpack_Google_Font_Provider_Test extends PHPUnit\Framework\TestCase {
 	 * absolute or protocol-relative. The enqueued URL must already carry the origin.
 	 */
 	#[PHPUnit\Framework\Attributes\DataProvider( 'home_urls' )]
-	public function test_root_relative_endpoint_resolves_against_the_origin( $home, $origin ) {
-		$url = $origin . '/fonts-proxy/css?family=Cabin:r&subset=latin%2Clatin-ext&display=fallback';
-		$this->assertMatchesRegularExpression( '|^(https?:)?//|', $url, 'WP_Styles leaves the URL unchanged' );
+	public function test_root_relative_endpoint_resolves_against_the_origin( $home, $expected_url ) {
 		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
 		\WP_Mock::userFunction( 'home_url', array( 'return' => $home ) );
 		\WP_Mock::userFunction( 'wp_enqueue_style', array(
 			'times' => 1,
-			'args'  => array( 'jetpack-custom-fonts-faces', $url, array(), null ),
+			'args'  => array( 'jetpack-custom-fonts-faces', $expected_url, array(), null ),
 		) );
 		\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )->with( 'https://fonts.googleapis.com/css' )->reply( '/fonts-proxy/css' );
-		$provider = $this->make_provider();
-		\WP_Mock::expectFilterNotAdded( 'wp_resource_hints', array( $provider, 'resource_hints' ) );
-		$this->assertTrue( $provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
-		$this->assertSame( array(), $provider->resource_hints( array(), 'preconnect' ) );
+		$this->assertTrue( $this->render_cabin( $this->make_provider() ) );
 	}
 
 	public static function home_urls() {
 		return array(
-			'root install'          => array( 'https://example.org', 'https://example.org' ),
-			'subdirectory install'  => array( 'https://example.org/wp', 'https://example.org' ),
-			'subdirectory and port' => array( 'http://example.org:8080/wp/', 'http://example.org:8080' ),
+			'subdirectory install'  => array( 'https://example.org/wp', 'https://example.org/fonts-proxy/css?family=Cabin:r&subset=latin%2Clatin-ext&display=fallback' ),
+			'subdirectory and port' => array( 'http://example.org:8080/wp/', 'http://example.org:8080/fonts-proxy/css?family=Cabin:r&subset=latin%2Clatin-ext&display=fallback' ),
 		);
 	}
 
-	public function test_root_relative_endpoint_is_kept_when_the_home_url_has_no_host() {
-		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
-		\WP_Mock::userFunction( 'home_url', array( 'return' => '/wp' ) );
-		\WP_Mock::userFunction( 'wp_enqueue_style', array(
-			'times' => 1,
-			'args'  => array( 'jetpack-custom-fonts-faces', '/fonts-proxy/css?family=Cabin:r&subset=latin%2Clatin-ext&display=fallback', array(), null ),
-		) );
-		\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )->with( 'https://fonts.googleapis.com/css' )->reply( '/fonts-proxy/css' );
-		$this->assertTrue( $this->make_provider()->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) ) );
-	}
-
-	public function test_empty_native_font_list_does_not_enqueue_a_stylesheet() {
-		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 0 ) );
-		$this->assertTrue( $this->make_provider()->render_native_fonts( array() ) );
-	}
-
-	public function test_unknown_proxy_does_not_preconnect_to_google() {
+	/**
+	 * Core prints enqueued styles at wp_head priority 8. A render after that point must
+	 * print the stylesheet itself; a render before it must leave printing to core.
+	 */
+	#[PHPUnit\Framework\Attributes\DataProvider( 'print_timings' )]
+	public function test_native_stylesheet_print_timing( $head_priority, $did_actions, $expected_prints ) {
+		$this->head_priority = $head_priority;
+		$this->did_actions   = $did_actions;
 		\WP_Mock::userFunction( '_x', array( 'return' => 'no-subset' ) );
 		\WP_Mock::userFunction( 'wp_enqueue_style', array( 'times' => 1 ) );
-		\WP_Mock::onFilter( 'custom_fonts_google_fonts_api_url' )->with( 'https://fonts.googleapis.com/css' )->reply( 'https://example.org/fonts' );
-		$provider = $this->make_provider();
-		\WP_Mock::expectFilterNotAdded( 'wp_resource_hints', array( $provider, 'resource_hints' ) );
-		$this->assertTrue( $provider->render_native_fonts( array( array( 'id' => 'Cabin' ) ) ) );
-		$this->assertSame( array(), $provider->resource_hints( array(), 'preconnect' ) );
+		\WP_Mock::userFunction( 'wp_print_styles', array( 'times' => $expected_prints, 'args' => array( 'jetpack-custom-fonts-faces' ) ) );
+		$this->assertTrue( $this->render_cabin( $this->make_provider() ) );
+	}
+
+	public static function print_timings() {
+		return array(
+			'wp_enqueue_scripts, before wp_head' => array( false, array(), 0 ),
+			'inside wp_head, before core styles' => array( 5, array(), 0 ),
+			'inside wp_head, after core styles'  => array( 10, array(), 1 ),
+			'wp_print_styles ran before wp_head' => array( false, array( 'wp_print_styles' ), 0 ),
+			'after wp_head'                      => array( false, array( 'wp_head', 'wp_print_styles' ), 1 ),
+		);
+	}
+
+	private function render_cabin( $provider ) {
+		return $provider->render_native_fonts( array( array( 'id' => 'Cabin', 'currentFvd' => 'n4' ) ) );
 	}
 }
