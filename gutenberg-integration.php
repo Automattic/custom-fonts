@@ -25,12 +25,13 @@ function custom_fonts_append_font_configuration_in_gutenberg_editor( $settings )
 add_filter( 'block_editor_settings_all', 'custom_fonts_append_font_configuration_in_gutenberg_editor' );
 
 /**
- * Enqueue the font script loader.
+ * Load saved fonts in the editor content, including the iframe on WordPress 6.3+.
+ * The front end also fires enqueue_block_assets and handles its own font loading.
  *
  * @return void
  */
 function enqueue_font_loader_script_in_gutenberg() {
-	if ( function_exists( 'wp_is_block_theme' ) && wp_is_block_theme() ) {
+	if ( ! is_admin() || ( function_exists( 'wp_is_block_theme' ) && wp_is_block_theme() ) ) {
 		return;
 	}
 
@@ -40,4 +41,4 @@ function enqueue_font_loader_script_in_gutenberg() {
 	$fonts->enqueue_fonts();
 }
 
-add_action( 'enqueue_block_editor_assets', 'enqueue_font_loader_script_in_gutenberg' );
+add_action( 'enqueue_block_assets', 'enqueue_font_loader_script_in_gutenberg' );
