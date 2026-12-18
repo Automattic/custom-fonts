@@ -36,11 +36,8 @@ function enqueue_font_loader_script_in_gutenberg() {
 	}
 
 	$fonts = Jetpack_Fonts::get_instance();
-	if ( ! $fonts->get_fonts() ) {
-		return;
-	}
-
 	$fonts->register_providers();
+
 	$fonts->enqueue_fonts();
 }
 
